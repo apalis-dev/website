@@ -1,0 +1,114 @@
+---
+title: Staying up when the backend restarts
+excerpt: What happens to a worker when Redis or Postgres briefly goes away, and the few lines that bring it back cleanly.
+bottomNavigation: pagination
+---
+
+## What happens
+
+Your worker talks to its backend over a network connection. If Redis restarts, a deploy moves it, or the network
+drops for a moment, the next poll fails and the worker stops with an error. Jobs are not lost: they are still in
+the backend, waiting for a worker to pick them up again.
+
+So the question is just how the worker comes back.
+
+## Let the Monitor restart it
+
+Run your worker under a `Monitor` and tell it to restart on errors:
+
+```rust
+Monitor::new()
+    .register(|_restarts| {
+        WorkerBuilder::new("emails")
+            .backend(RedisStorage::new(conn.clone()))
+            .build(send_email)
+    })
+    .should_restart(|_, _| true)
+    .run()
+    .await?;
+```
+
+That alone brings the worker back. There is one catch.
+
+## Wait for the connection before restarting
+
+`before_start` runs right before the worker starts, so it is the place to make the restart wait until Redis is
+actually back. The connection from `apalis_redis::connect` is a `ConnectionManager`, which reconnects in the
+background, and any command sent on it waits for that reconnect. So `before_start` can send `PING` until it gets
+an answer, backing off a little between tries. Put a limit on the wait: if Redis stays down, return an error so
+the failure shows up instead of the worker waiting forever.
+
+One more thing: give each restart its own worker name. Redis remembers the old worker for a little while after
+it stops, and turns away a new worker with the same name until that times out. Without a new name, the Monitor
+restarts again straight away, and again, very fast, until the old registration expires. The closure passed to
+`register` receives the restart count, which makes a handy suffix:
+
+```rust
+Monitor::new()
+    .register(move |restarts| {
+        let backend = RedisStorage::new(conn.clone()).before_start(move |b| {
+            let mut conn = b.get_connection().clone();
+            async move {
+                // Wait for Redis: a command on a ConnectionManager awaits any
+                // reconnect in progress, so keep sending PING until it answers.
+                let wait_for_redis = async {
+                    let mut wait_ms = 100;
+                    loop {
+                        let res: redis::RedisResult<String> =
+                            redis::cmd("PING").query_async(&mut conn).await;
+                        if res.is_ok() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        wait_ms = (wait_ms * 2).min(5_000);
+                    }
+                };
+                // Give up after 30 s and report it. A single PING can block while
+                // the ConnectionManager retries, so bound the whole wait.
+                tokio::time::timeout(Duration::from_secs(30), wait_for_redis)
+                    .await
+                    .map_err(|_| {
+                        redis::RedisError::from(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "redis still unreachable",
+                        ))
+                        .into()
+                    })
+            }
+        });
+        // A new name per restart, so Redis doesn't turn the worker away.
+        WorkerBuilder::new(format!("emails-{restarts}"))
+            .backend(backend)
+            .build(send_email)
+    })
+    .should_restart(|_, _| true)
+    .run()
+    .await?;
+```
+
+If Redis stays down longer than the limit, `before_start` returns the error, the Monitor logs it and restarts
+the worker, and the wait starts again.
+
+Jobs the old worker had in flight are not lost: once it has missed enough heartbeats to count as orphaned
+(`heartbeat_interval` × `missed_heartbeats`, 5 minutes by default), a live worker puts them back on the queue and
+they run again. If 5 minutes is too long for you, lower those two settings in the storage `Config`.
+
+With this in place, a Redis outage costs one restart (plus one per 30 s that Redis stays down) instead of
+thousands, and the worker picks up where it left off.
+
+## Try it
+
+The [`reconnect` example](https://github.com/apalis-dev/apalis-redis/tree/main/examples) in apalis-redis does
+exactly this. Start it, then restart Redis while it runs:
+
+```bash
+REDIS_URL=redis://127.0.0.1:6379 cargo run --example reconnect
+docker restart <your-redis-container>
+```
+
+You'll see it carry on processing once Redis is back.
+
+## See also
+
+- [Monitoring](/docs/guides/workers/monitor) for restart policies and events.
+- [Backend extensions](/docs/guides/backend/backend-ext#before_start) for `before_start` and the other lifecycle hooks.
